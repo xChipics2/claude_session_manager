@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import threading
+import unicodedata
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -77,6 +78,32 @@ def _first_prompt(head: bytes) -> str | None:
             if text and not text.startswith("<"):
                 return text
     return None
+
+
+def fold(text: str) -> str:
+    """Lower case, without accents."""
+    return "".join(c for c in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(c))
+
+
+def chat_text(path: str) -> str:
+    """What the person and Claude wrote in a transcript, folded for searching (no tool calls or results)."""
+    out: list[str] = []
+    with open(path, "rb") as f:
+        for line in f:
+            if b'"type":"user"' not in line and b'"type":"assistant"' not in line:
+                continue
+            try:
+                entry = json.loads(line)
+                if entry.get("type") not in ("user", "assistant") or entry.get("isMeta"):
+                    continue
+                content = entry["message"]["content"]
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if isinstance(content, str):
+                out.append(content)
+            elif isinstance(content, list):
+                out += [str(b.get("text", "")) for b in content if isinstance(b, dict) and b.get("type") == "text"]
+    return fold("\n".join(out))
 
 
 def _clip(text: str | None, n: int = 600) -> str | None:
@@ -261,6 +288,7 @@ class SessionIndex:
         self.projects_dirs = projects_dirs or {"": PROJECTS_DIR}  # account -> folder
         self.sessions: dict[str, Session] = {}
         self._cache: dict[str, dict] = {}
+        self._chats: dict[str, tuple[int, float, str]] = {}  # file -> size, mtime, text (memory only)
         try:
             data = json.loads(cache_file.read_text(encoding="utf-8"))
             if data.get("version") == CACHE_VERSION:
@@ -315,6 +343,23 @@ class SessionIndex:
         if changed:
             self.save()
         return changed
+
+    def search_chats(self, query: str) -> set[str]:
+        """IDs of the sessions whose conversation contains query. The first search reads every
+        transcript; later ones only those that changed."""
+        q = fold(query.strip())
+        hits: set[str] = set()
+        for s in list(self.sessions.values()):
+            cached = self._chats.get(s.file)
+            if cached is None or cached[:2] != (s.size, s.mtime):
+                try:
+                    cached = (s.size, s.mtime, chat_text(s.file))
+                except OSError:
+                    continue
+                self._chats[s.file] = cached
+            if q in cached[2]:
+                hits.add(s.id)
+        return hits
 
     def save(self) -> None:
         with self._save_lock:

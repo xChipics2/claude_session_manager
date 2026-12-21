@@ -58,6 +58,9 @@ name_prefix = ''
 
 # Extra arguments for every claude launch, e.g. ['--model', 'opus'].
 claude_args = []
+# PowerShell command that starts Claude, e.g. a function of your profile: 'Start-Claude -Account work'.
+# It gets the arguments (--resume <id> ...). If set, the PowerShell profile is loaded. '' = plain claude.
+claude_command = ''
 
 # Look for a new version when the launcher starts (at most once a day).
 check_updates = true
@@ -104,6 +107,7 @@ class Config:
     remote_control: bool = True
     name_prefix: str = ""
     claude_args: list[str] = field(default_factory=list)
+    claude_command: str = ""
     window: str = ""
     check_updates: bool = True
     folders: dict[str, dict] = field(default_factory=dict)  # norm(abs path) -> settings
@@ -186,6 +190,7 @@ def parse_config(text: str) -> Config:
         remote_control=bool(data.get("remote_control", True)),
         name_prefix=data.get("name_prefix") or socket.gethostname().lower(),
         claude_args=list(data.get("claude_args", [])),
+        claude_command=data.get("claude_command", "").strip(),
         window=data.get("window", ""),
         check_updates=bool(data.get("check_updates", True)),
         folders=folders,

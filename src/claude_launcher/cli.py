@@ -145,9 +145,12 @@ def run(argv: list[str] | None = None) -> None:
             workdir, cargs = model.resume_args(s)
             config_dir = model.cfg.config_dir(s.account)
             if args.dry_run:
-                print(f"[dry run] {s.title}\n    cd {workdir}; {terminal.claude_command(cargs, config_dir)}")
+                command = terminal.claude_command(cargs, config_dir, model.cfg.claude_command)
+                print(f"[dry run] {s.title}\n    cd {workdir}; {command}")
             elif os.path.isdir(workdir):
-                terminal.open_tab(workdir, clip(s.title, 30), cargs, model.cfg.window, config_dir)
+                terminal.open_tab(
+                    workdir, clip(s.title, 30), cargs, model.cfg.window, config_dir, model.cfg.claude_command
+                )
                 print(f"opened {s.title}")
                 time.sleep(0.8)
         return

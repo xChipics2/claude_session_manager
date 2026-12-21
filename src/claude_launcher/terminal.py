@@ -9,15 +9,34 @@ import os
 import re
 import shutil
 import subprocess
+from pathlib import Path
 
 import psutil
+
+from claude_launcher.sessions import DEFAULT_CONFIG_DIR
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 
 
-def running_sessions() -> dict[str, int]:
-    """Session IDs that appear on the command line of a running claude process -> PID."""
+def registered_sessions(folder: Path) -> dict[str, int]:
+    """Claude Code keeps a <pid>.json with the session ID for each running process. Files left behind
+    by a crash are ignored: their PID is gone or belongs to another program."""
     found: dict[str, int] = {}
+    for f in folder.glob("*.json"):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            pid, sid = int(data["pid"]), str(data["sessionId"])
+            if psutil.Process(pid).name().lower().startswith(("claude", "node")):
+                found[sid.lower()] = pid
+        except (OSError, ValueError, KeyError, TypeError, psutil.Error):
+            continue
+    return found
+
+
+def running_sessions() -> dict[str, int]:
+    """Sessions open in a running claude process -> PID: those Claude Code lists in ~/.claude/sessions,
+    plus the IDs on the command line of claude processes."""
+    found = registered_sessions(DEFAULT_CONFIG_DIR / "sessions")
     for p in psutil.process_iter(["name"]):
         name = (p.info.get("name") or "").lower()
         if not name.startswith("claude"):
@@ -46,14 +65,14 @@ def ps_quote(s: str) -> str:
     return "'" + s.replace("'", "''") + "'"
 
 
-def claude_command(args: list[str], config_dir: str | None = None) -> str:
+def claude_command(args: list[str], config_dir: str | None = None, command: str = "") -> str:
     """config_dir chooses the account: "" = the normal ~/.claude, None = whatever the environment says.
 
     It is set in the command because a new tab gets Windows Terminal's environment, not ours."""
     env = ""
     if config_dir is not None:
         env = f"$env:CLAUDE_CONFIG_DIR = {ps_quote(config_dir) if config_dir else '$null'}; "
-    return env + "claude " + " ".join(ps_quote(a) for a in args)
+    return env + (command or "claude") + " " + " ".join(ps_quote(a) for a in args)
 
 
 def run_auth(args: list[str], config_dir: str | None) -> subprocess.CompletedProcess[str]:
@@ -103,11 +122,14 @@ def auth_logout(config_dir: str | None) -> str:
     return "" if out.returncode == 0 else (out.stderr or out.stdout).strip() or f"exit code {out.returncode}"
 
 
-def open_tab(workdir: str, title: str, args: list[str], window: str, config_dir: str | None = None) -> None:
+def open_tab(
+    workdir: str, title: str, args: list[str], window: str, config_dir: str | None = None, command: str = ""
+) -> None:
     title = title.replace(";", ",")  # ';' separates commands for wt.exe
-    cmd = f"$Host.UI.RawUI.WindowTitle = {ps_quote(title)}; {claude_command(args, config_dir)}"
+    cmd = f"$Host.UI.RawUI.WindowTitle = {ps_quote(title)}; {claude_command(args, config_dir, command)}"
     encoded = base64.b64encode(cmd.encode("utf-16-le")).decode()
-    shell = ["powershell.exe", "-NoExit", "-NoProfile", "-EncodedCommand", encoded]
+    profile = [] if command else ["-NoProfile"]  # a custom command may be defined in the profile
+    shell = ["powershell.exe", "-NoExit", *profile, "-EncodedCommand", encoded]
     wt = shutil.which("wt")
     quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if wt:

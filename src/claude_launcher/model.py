@@ -58,6 +58,7 @@ class Model:
         self.cfg, self.state, self.index = cfg, state, index
         self.repos: set[str] = set()
         self.pending: dict[str, Session] = {}  # started from here, no transcript yet
+        self.chat_hits: tuple[str, set[str]] = ("", set())  # query, sessions with it in the conversation
         self._listing: dict[str, tuple[float, list[tuple[str, str, bool]]]] = {}
         self.rediscover()
 
@@ -172,7 +173,7 @@ class Model:
 
         def session_matches(s: Session) -> bool:
             hay = " ".join(filter(None, (s.title, s.first_prompt, s.last_prompt, s.branch, s.id, s.folder, s.account)))
-            return q in hay.lower()
+            return q in hay.lower() or (self.chat_hits[0] == q and s.id in self.chat_hits[1])
 
         # Folders: git repos + folders with sessions (+ sessions just started from here)
         by_folder = self.index.by_folder()

@@ -140,7 +140,7 @@ class Launcher(App[str]):
     # Layout ------------------------------------------------------------------
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Input(placeholder="/  search names, prompts, branches, folders", id="search")
+        yield Input(placeholder="/  search names, chats, branches, folders", id="search")
         with Horizontal(id="main"):
             tree = SessionTree("sessions", id="tree")
             tree.show_root = False
@@ -394,7 +394,12 @@ class Launcher(App[str]):
                     workdir, args = self.model.resume_args(s)
                     t.append("\nEnter runs\n", "bold")
                     t.append(
-                        f"cd {workdir}\n{terminal.claude_command(args, self.model.cfg.config_dir(s.account))}\n", "dim"
+                        f"cd {workdir}\n"
+                        + terminal.claude_command(
+                            args, self.model.cfg.config_dir(s.account), self.model.cfg.claude_command
+                        )
+                        + "\n",
+                        "dim",
                     )
                 else:
                     t.append("\nThe folder is gone: press m to move the session to its new place.\n", "yellow")
@@ -447,10 +452,12 @@ class Launcher(App[str]):
         config_dir = self.model.cfg.config_dir(account)
         if self.dry_run:
             self.notify(
-                f"[dry run] cd {workdir}\n{terminal.claude_command(args, config_dir)}", markup=False, timeout=15
+                f"[dry run] cd {workdir}\n{terminal.claude_command(args, config_dir, self.model.cfg.claude_command)}",
+                markup=False,
+                timeout=15,
             )
             return False
-        terminal.open_tab(workdir, title, args, self.model.cfg.window, config_dir)
+        terminal.open_tab(workdir, title, args, self.model.cfg.window, config_dir, self.model.cfg.claude_command)
         self.notify(f"Opened {title}", markup=False)
         self.set_timer(3, self.refresh_running)
         return True
@@ -704,6 +711,24 @@ class Launcher(App[str]):
     def search_changed(self, event: Input.Changed) -> None:
         self.query_text = event.value
         self.populate()
+        if len(event.value.strip()) >= 3:
+            self.search_chats(event.value)
+
+    @work(thread=True, exclusive=True, group="chats")
+    def search_chats(self, query: str) -> None:
+        """Also look inside the conversations. Names match at once; these are added when found."""
+        time.sleep(0.25)  # wait for a pause in the typing
+        if query != self.query_text:
+            return
+        model = self.model
+        hits = model.index.search_chats(query)
+
+        def apply() -> None:
+            if query == self.query_text and model is self.model:
+                model.chat_hits = (query.lower().strip(), hits)
+                self.populate()
+
+        self.call_from_thread(apply)
 
     @on(Input.Submitted, "#search")
     def search_submitted(self) -> None:
