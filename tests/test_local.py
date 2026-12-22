@@ -66,6 +66,11 @@ def test_recent_lists_every_folder_newest_first(ws):
         assert recent.is_expanded
         assert [n.data.session.title for n in recent.children] == ["New", "Old"]
         assert "beta" in str(recent.children[0].label)
+        assert app.stree.cursor_node is recent.children[0]  # details of the latest one, not of the group
+        assert ID2 in str(app.query_one("#details").render())
+        await pilot.press("up")
+        await pilot.pause(0.1)
+        assert "Recent" not in str(app.query_one("#details").render())
 
     run(app, script)
 

@@ -153,7 +153,8 @@ class Launcher(App[str]):
 
     def on_mount(self) -> None:
         self.stree = self.query_one(SessionTree)
-        self.populate()
+        recent = self.model.build().recent
+        self.populate(f"n:s:{recent[0].id}" if recent else None)  # start on the latest session
         self.stree.focus()
         self.refresh_running()
         self.set_interval(4, self.refresh_running)
@@ -426,7 +427,7 @@ class Launcher(App[str]):
             if f.exists:
                 t.append("\nn starts a new session here, a creates a subfolder", "dim")
         else:
-            t.append(str(node.label) + "\n", "bold")
+            t.append("Select a session to see its details.", "dim")  # a group: its name is already in the tree
         box.update(t)
 
     # Actions -----------------------------------------------------------------
