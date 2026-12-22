@@ -124,7 +124,7 @@ def test_search_filters_the_tree(ws):
         assert titles == ["Waveguide"]
         await pilot.press("escape")
         await pilot.pause(0.2)
-        assert len([n for n in app.nodes.values() if n.data.kind == "session"]) == 2
+        assert len({n.data.session.id for n in app.nodes.values() if n.data.kind == "session"}) == 2
 
     run(app, script)
 

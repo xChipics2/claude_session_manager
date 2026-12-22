@@ -54,6 +54,22 @@ def test_search_inside_chats(ws):
     assert ix.search_chats("conexion") == set()
 
 
+def test_recent_lists_every_folder_newest_first(ws):
+    ws.session(ws.path("alpha"), ID1, title="Old", mtime=1000)
+    ws.session(ws.path("group", "beta"), ID2, title="New", mtime=2000)
+    app, _ = make_app(ws)
+    app.model.state.expanded.clear()  # every folder closed
+    app.model.state.expanded.add("g:recent")
+
+    async def script(app, pilot):
+        recent = app.nodes["g:recent"]
+        assert recent.is_expanded
+        assert [n.data.session.title for n in recent.children] == ["New", "Old"]
+        assert "beta" in str(recent.children[0].label)
+
+    run(app, script)
+
+
 def test_search_box_finds_chat_text(ws):
     ws.session(ws.path("alpha"), ID1, title="One", prompts=("a", "needle here", "z"))
     ws.session(ws.path("alpha"), ID2, title="Two", prompts=("x",))

@@ -129,6 +129,7 @@ class Launcher(App[str]):
         self.dry_run = dry_run
         self.startup_msg = startup_msg
         self.running: dict[str, int] = {}
+        model.state.expanded.add("g:recent")  # open at every start: nothing stays out of sight in a folder
         self.query_text = ""
         self.show_hidden = False
         self.nodes: dict[str, TreeNode[NodeData]] = {}
@@ -274,6 +275,10 @@ class Launcher(App[str]):
             self.nodes[key] = node
             return node
 
+        if view.recent and not filtering:  # a search already opens every folder
+            g = add_group("Recent", "g:recent")
+            for s in view.recent:
+                add_session(g, s, "n:", show_folder=True)
         if view.fav_folders or view.fav_sessions:
             g = add_group("★ Favourites", "g:fav")
             for s in view.fav_sessions:

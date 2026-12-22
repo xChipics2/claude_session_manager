@@ -36,6 +36,7 @@ class View:
     roots: list[Folder]
     other: list[Folder]
     missing: list[Folder]
+    recent: list[Session] = field(default_factory=list)  # every session shown, newest first
 
 
 def clip(text: str, n: int) -> str:
@@ -255,7 +256,8 @@ class Model:
 
         other.sort(key=lambda f: f.path.lower())
         missing.sort(key=lambda f: f.path.lower())
-        return View(fav_folders, fav_sessions, roots, other, missing)
+        recent = sorted((s for f in index_by_n.values() for s in f.sessions), key=lambda s: s.mtime, reverse=True)
+        return View(fav_folders, fav_sessions, roots, other, missing, recent)
 
     def favourite_targets(self, running: dict[str, int]) -> list[Session]:
         """Favourite sessions, plus the latest session of each favourite folder, not already open."""
