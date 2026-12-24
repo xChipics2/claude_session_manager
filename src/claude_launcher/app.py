@@ -8,23 +8,83 @@ import re
 import subprocess
 import time
 import uuid
+from collections import Counter
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from rich.text import Text
 from textual import on, work
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, SystemCommand
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import Screen
 from textual.widgets import Footer, Header, Input, Label, Static, Tree
 from textual.widgets.tree import TreeNode
+from textual.worker import get_current_worker
 
 from claude_launcher import __version__, terminal, update
 from claude_launcher.config import Config, data_dir
 from claude_launcher.dialogs import ConfirmScreen, InputScreen, UpdateScreen
-from claude_launcher.model import Folder, Model, age, clip
-from claude_launcher.sessions import Session, SessionIndex, delete_session, move_session, norm, rename_session
+from claude_launcher.model import Folder, Model, View, age, clip
+from claude_launcher.sessions import (
+    Session,
+    SessionIndex,
+    delete_session,
+    last_messages,
+    move_session,
+    norm,
+    rename_session,
+    restore_session,
+)
 from claude_launcher.settings import SettingsScreen
+
+# kind of terminal.Live: symbol, colour, text, name of its group
+STATES = {
+    "waiting": ("◆", "bold #f9e2af", "te espera", "TE ESPERAN"),
+    "busy": ("●", "#89b4fa", "trabajando", "TRABAJANDO"),
+    "idle": ("✓", "#a6e3a1", "terminó", "TERMINADAS"),
+    "open": ("○", "dim", "abierta", "ABIERTAS"),
+}
+FILTERS = {  # typed in the search box as :word
+    "espera": "waiting",
+    "trabajando": "busy",
+    "lista": "idle",
+    "terminada": "idle",
+}
+
+
+def elapsed(since: float) -> str:
+    minutes = int(max(0, time.time() - since) // 60)
+    if not since:
+        return ""
+    if minutes < 1:
+        return "ahora"
+    return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h" if minutes < 1440 else f"{minutes // 1440} d"
+
+
+def sparkline(counts: list[int]) -> str:
+    top = max(counts, default=0) or 1
+    return "".join("▁▂▃▄▅▆▇█"[round(7 * c / top)] for c in counts)
+
+
+def git_changes(folder: str) -> list[str] | None:
+    """Changed files as git status prints them; None if it isn't a repository."""
+    try:
+        out = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "-C", folder, "status", "--porcelain"],
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},  # never get in the way of a git command in a tab
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.splitlines() if out.returncode == 0 else None
 
 
 @dataclass
@@ -90,27 +150,36 @@ class Launcher(App[str]):
     #search { margin: 0 1; }
     #main { height: 1fr; }
     SessionTree { width: 3fr; border: round $primary; }
-    #details-box { width: 2fr; border: round $secondary; padding: 0 1; }
+    #side { width: 2fr; }
+    #details-box { height: 1fr; border: round $secondary; padding: 0 1; }
+    SessionTree:focus { border: round $accent; }
+    #activity { height: 1; padding: 0 2; color: $text-muted; }
+    #main.zoom SessionTree { width: 1fr; }
+    #main.zoom #side { width: 3fr; }
     ModalScreen { align: center middle; }
     .dialog { width: 80; height: auto; border: thick $primary; background: $surface; padding: 1 2; }
     .dialog Input { margin: 1 0; }
     .hint { color: $text-muted; }
     """
     BINDINGS = [
-        Binding("n", "new_session", "New session"),
-        Binding("s", "settings", "Settings"),
-        Binding("f", "favourite", "Favourite"),
-        Binding("h", "hide", "Hide"),
-        Binding("m", "move", "Move"),
-        Binding("e", "rename", "Rename"),
+        Binding("n", "new_session", "Nueva"),
+        Binding("slash", "search", "Buscar"),
+        Binding("plus", "zoom", "Ampliar"),
+        Binding("z", "undo", "Deshacer"),
+        Binding("question_mark", "help", "Ayuda"),
+        Binding("s", "settings", "Settings", show=False),
+        Binding("f", "favourite", "Favourite", show=False),
+        Binding("h", "hide", "Hide", show=False),
+        Binding("m", "move", "Move", show=False),
+        Binding("e", "rename", "Rename", show=False),
         Binding("F2", "rename", "Rename", show=False),
-        Binding("delete", "delete", "Delete"),
-        Binding("a", "add_folder", "New folder"),
-        Binding("full_stop", "toggle_hidden", "Show hidden"),
-        Binding("slash", "search", "Search"),
-        Binding("o", "open_favourites", "Open favourites"),
-        Binding("r", "rescan", "Rescan"),
-        Binding("q", "quit", "Quit"),
+        Binding("delete", "delete", "Delete", show=False),
+        Binding("a", "add_folder", "New folder", show=False),
+        Binding("full_stop", "toggle_hidden", "Show hidden", show=False),
+        Binding("o", "open_favourites", "Open favourites", show=False),
+        Binding("r", "rescan", "Rescan", show=False),
+        Binding("q", "quit", "Quit", show=False),
+        *(Binding(str(i), f"jump({i})", f"Ir a la sesión {i}", show=False) for i in range(1, 10)),
     ]
 
     def __init__(
@@ -129,7 +198,12 @@ class Launcher(App[str]):
         self.dry_run = dry_run
         self.startup_msg = startup_msg
         self.running: dict[str, int] = {}
+        self.live: dict[str, terminal.Live] = {}  # what each open session is doing
+        self.numbers: dict[str, int] = {}  # open session -> key that jumps to its tab
+        self.previews: dict[str, tuple[tuple, Text]] = {}  # session -> (transcript version, conversation and changes)
+        self.undo: list[tuple[str, Callable[[], None]]] = []
         model.state.expanded.add("g:recent")  # open at every start: nothing stays out of sight in a folder
+        model.state.expanded.update(f"g:{kind}" for kind in STATES)
         self.query_text = ""
         self.show_hidden = False
         self.nodes: dict[str, TreeNode[NodeData]] = {}
@@ -141,17 +215,21 @@ class Launcher(App[str]):
     # Layout ------------------------------------------------------------------
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Input(placeholder="/  search names, chats, branches, folders", id="search")
+        hint = "/  buscar nombres, chats, ramas, carpetas   :espera  :trabajando  :lista  :hoy  :carpeta"
+        yield Input(placeholder=hint, id="search")
         with Horizontal(id="main"):
             tree = SessionTree("sessions", id="tree")
             tree.show_root = False
             tree.guide_depth = 3
             yield tree
-            with VerticalScroll(id="details-box"):
-                yield Static(id="details")
+            with Vertical(id="side"):
+                with VerticalScroll(id="details-box"):
+                    yield Static(id="details")
+                yield Static(id="activity")
         yield Footer()
 
     def on_mount(self) -> None:
+        self.theme = "catppuccin-mocha"
         self.stree = self.query_one(SessionTree)
         recent = self.model.build().recent
         self.populate(f"n:s:{recent[0].id}" if recent else None)  # start on the latest session
@@ -179,7 +257,9 @@ class Launcher(App[str]):
     def update_subtitle(self) -> None:
         n = sum(1 for s in self.model.index.sessions.values() if s.has_prompt)
         known = set(self.model.index.sessions) | set(self.model.pending)
-        bits = [f"{n} sessions", f"{len(set(self.running) & known)} open"]
+        kinds = [self.kind(sid) for sid in set(self.running) & known]
+        bits = [f"{STATES[k][0]} {kinds.count(k)} {STATES[k][2]}" for k in STATES if k in kinds]
+        bits.append(f"{n} sesiones")
         if self.show_hidden:
             bits.append("showing hidden")
         if self.dry_run:
@@ -187,13 +267,57 @@ class Launcher(App[str]):
         self.sub_title = " · ".join(bits)
 
     # Tree --------------------------------------------------------------------
+    def kind(self, sid: str) -> str:
+        return self.live[sid].kind if sid in self.live else "open"
+
+    def live_label(self, s: Session) -> Text:
+        """An open session in the groups at the top: key, state, how long, folder."""
+        symbol, style, words, _ = STATES[self.kind(s.id)]
+        number = self.numbers.get(s.id)
+        t = Text()
+        t.append(f"{number} " if number else "  ", "bold")
+        t.append(f"{symbol} ", style)
+        t.append(clip(s.title, 45))
+        since = elapsed(self.live[s.id].since) if s.id in self.live else ""
+        t.append(f"  {words}" + (f" · {since}" if since else ""), style)
+        t.append(f"  {os.path.basename(s.folder)}", "dim")
+        return t
+
+    def live_sessions(self) -> dict[str, list[Session]]:
+        """Open sessions by kind, the one longest in its state first."""
+        groups: dict[str, list[Session]] = {kind: [] for kind in STATES}
+        for sid in self.running:
+            s = self.model.index.sessions.get(sid) or self.model.pending.get(sid)
+            if s:
+                groups[self.kind(sid)].append(s)
+        for lst in groups.values():
+            lst.sort(key=lambda s: (self.live[s.id].since if s.id in self.live else 0, s.id))
+        return groups
+
+    def split_query(self) -> tuple[str, list[Callable[[Session], bool]]]:
+        """The text to search, and a check for each :filter."""
+        words, checks = [], []
+        for w in self.query_text.split():
+            if not w.startswith(":"):
+                words.append(w)
+            elif w[1:].lower() in FILTERS:
+                wanted = FILTERS[w[1:].lower()]
+                checks.append(lambda s, wanted=wanted: s.id in self.running and self.kind(s.id) == wanted)
+            elif w.lower() == ":hoy":
+                checks.append(lambda s: s.when.date() == datetime.now().date())
+            elif w[1:]:
+                name = w[1:].lower()
+                checks.append(lambda s, name=name: name in os.path.basename(s.folder).lower())
+        return " ".join(words), checks
+
     def session_label(self, s: Session, show_folder: bool = False) -> Text:
         t = Text()
         pending = bool(s.extra.get("pending"))
         if pending:
             t.append("◌ ", "yellow")
         elif s.id in self.running:
-            t.append("● ", "green")
+            symbol, color, *_ = STATES[self.kind(s.id)]
+            t.append(f"{symbol} ", color)
         else:
             t.append("  ")
         if s.id in self.model.state.fav_sessions:
@@ -201,7 +325,7 @@ class Launcher(App[str]):
         hidden = not pending and (s.id in self.model.state.hidden_sessions or not s.has_prompt)
         t.append(clip(s.title, 55), "dim italic" if hidden else "")
         if show_folder:
-            t.append(f"  {os.path.basename(s.folder)}", "magenta")
+            t.append(f"  {os.path.basename(s.folder)}", "#94e2d5")
         t.append(f"  {age(s.mtime)}", "dim")
         if s.remote:
             t.append("  rc", "cyan")
@@ -236,8 +360,12 @@ class Launcher(App[str]):
         tree = self.stree
         keep = select or (tree.cursor_node.data.key if tree.cursor_node and tree.cursor_node.data else None)
         keep_line = tree.cursor_line
-        view = self.model.build(self.query_text, self.show_hidden)
+        text, checks = self.split_query()
+        view = self.model.build(text, self.show_hidden)
         filtering = bool(self.query_text.strip())
+        live = self.live_sessions()
+        ordered = [s.id for lst in live.values() for s in lst]
+        self.numbers = {sid: i for i, sid in enumerate(ordered[:9], 1)}
         expanded = self.model.state.expanded
         self.nodes = {}
         self._listed = set()  # folder keys whose subfolders are shown
@@ -276,8 +404,21 @@ class Launcher(App[str]):
             self.nodes[key] = node
             return node
 
+        if not filtering:
+            for kind, lst in live.items():
+                if lst:
+                    g = add_group(STATES[kind][3], f"g:{kind}")
+                    for s in lst:
+                        key = f"a:s:{s.id}"
+                        self.nodes[key] = g.add_leaf(self.live_label(s), NodeData("session", key, session=s))
+        if checks:  # a plain list: with filters, the folders only get in the way
+            hits = [s for s in view.recent if all(check(s) for check in checks)]
+            g = add_group(f"RESULTADOS  {len(hits)}", "g:results")
+            for s in hits:
+                add_session(g, s, "n:", show_folder=True)
+            view = View([], [], [], [], [])
         if view.recent and not filtering:  # a search already opens every folder
-            g = add_group("Recent", "g:recent")
+            g = add_group("RECIENTES", "g:recent")
             for s in view.recent:
                 add_session(g, s, "n:", show_folder=True)
         if view.fav_folders or view.fav_sessions:
@@ -301,7 +442,7 @@ class Launcher(App[str]):
         target = self.nodes.get(keep) if keep else None
         if target is None and keep and keep[1:2] == ":":
             # The item left its group (e.g. un-favourited or moved): follow it
-            for p in ("r:", "o:", "m:", "f:"):
+            for p in ("r:", "o:", "m:", "f:", "n:"):
                 target = self.nodes.get(p + keep[2:])
                 if target is not None:
                     break
@@ -321,6 +462,11 @@ class Launcher(App[str]):
 
         self.call_after_refresh(restore)
         self.update_subtitle()
+        today = datetime.now().date()
+        days = Counter((today - s.when.date()).days for s in self.model.index.sessions.values() if s.has_prompt)
+        counts = [days[d] for d in range(13, -1, -1)]
+        first = (today - timedelta(days=13)).strftime("%d/%m")
+        self.query_one("#activity", Static).update(f"Último uso  {first} {sparkline(counts)} hoy  ({counts[-1]})")
 
     @on(Tree.NodeExpanded)
     def node_expanded(self, event: Tree.NodeExpanded) -> None:
@@ -370,7 +516,9 @@ class Launcher(App[str]):
             if s.extra.get("pending"):
                 row("Status", "starting (no transcript yet)", "yellow")
             elif s.id in self.running:
-                row("Status", f"open in a tab (pid {self.running[s.id]})", "green")
+                symbol, style, words, _ = STATES[self.kind(s.id)]
+                since = elapsed(self.live[s.id].since) if s.id in self.live else ""
+                row("Status", f"{symbol} {words}" + (f" · {since}" if since else ""), style)
             else:
                 row("Status", "not running")
             if s.account:
@@ -389,6 +537,13 @@ class Launcher(App[str]):
                 row("Auto title", s.ai_title)
             if s.id in self.model.state.fav_sessions:
                 row("Favourite", "yes", "yellow")
+            if s.file:
+                version = (s.mtime, s.size, s.folder, int(time.time() // 30))  # git changes on its own
+                cached = self.previews.get(s.id)
+                if cached:
+                    t.append_text(cached[1])
+                if not cached or cached[0] != version:
+                    self.load_preview(s, version)
             if s.first_prompt:
                 t.append("\nFirst prompt\n", "bold")
                 t.append(s.first_prompt + "\n")
@@ -430,7 +585,108 @@ class Launcher(App[str]):
             t.append("Select a session to see its details.", "dim")  # a group: its name is already in the tree
         box.update(t)
 
+    @work(thread=True, exclusive=True, group="preview")
+    def load_preview(self, s: Session, version: tuple) -> None:
+        """The end of the conversation and the changed files, read out of the way of the keyboard."""
+        worker = get_current_worker()
+        time.sleep(0.15)  # moving through the list: only the session it stops at
+        if worker.is_cancelled:
+            return
+        t = Text()
+        try:
+            messages = last_messages(s.file)
+        except OSError:
+            messages = []
+        if messages:
+            t.append("\nConversación\n", "bold")
+        for role, text in messages:
+            t.append("Tú  " if role == "user" else "Claude  ", "bold #89b4fa" if role == "user" else "bold #cba6f7")
+            t.append(text + "\n\n")
+        changes = git_changes(s.worktree or s.folder)
+        if changes is not None:
+            t.append(f"Cambios en git: {len(changes) or 'ninguno'}\n", "bold")
+            for line in changes[:10]:
+                t.append(f"  {line}\n", "#f9e2af")
+            if len(changes) > 10:
+                t.append(f"  … y {len(changes) - 10} más\n", "dim")
+
+        def apply() -> None:
+            self.previews[s.id] = (version, t)
+            data = self.current()
+            if data and data.session and data.session.id == s.id:
+                self.show_details(self.stree.cursor_node)
+
+        if not worker.is_cancelled:
+            self.call_from_thread(apply)
+
     # Actions -----------------------------------------------------------------
+    def get_system_commands(self, screen: Screen) -> Iterable[SystemCommand]:
+        yield from super().get_system_commands(screen)
+        for title, help_, action in (
+            ("Nueva sesión", "En la carpeta seleccionada (n)", self.action_new_session),
+            ("Renombrar sesión", "Cambia su nombre (e)", self.action_rename),
+            ("Mover sesión", "A otra carpeta (m)", self.action_move),
+            ("Borrar sesión", "Va a la papelera (Supr)", self.action_delete),
+            ("Favorito", "Añade o quita de favoritos (f)", self.action_favourite),
+            ("Ocultar", "Oculta o muestra lo seleccionado (h)", self.action_hide),
+            ("Mostrar ocultas", "También las sesiones ocultas (.)", self.action_toggle_hidden),
+            ("Deshacer", "El último borrado u ocultado (z)", self.action_undo),
+            ("Nueva carpeta", "Dentro de la seleccionada (a)", self.action_add_folder),
+            ("Abrir favoritos", "Cada uno en una pestaña (o)", self.action_open_favourites),
+            ("Ampliar detalles", "Más espacio para la conversación (+)", self.action_zoom),
+            ("Volver a buscar carpetas", "Carpetas y sesiones nuevas (r)", self.action_rescan),
+            ("Ajustes", "Carpetas, cuentas y opciones (s)", self.action_settings),
+        ):
+            yield SystemCommand(title, help_, action)
+
+    def action_zoom(self) -> None:
+        self.query_one("#main").toggle_class("zoom")
+
+    def action_help(self) -> None:
+        if self.screen.query("HelpPanel"):
+            self.action_hide_help_panel()
+        else:
+            self.action_show_help_panel()
+
+    def action_undo(self) -> None:
+        if not self.undo:
+            self.notify("No hay nada que deshacer.")
+            return
+        what, back = self.undo[-1]
+        try:
+            back()
+        except OSError as e:
+            self.notify(f"No se pudo deshacer: {e}", severity="error", markup=False)
+            return
+        self.undo.pop()
+        self.model.state.save()
+        self.model.index.refresh()
+        self.populate()
+        self.notify(f"Deshecho: {what}", markup=False)
+
+    def action_jump(self, number: int) -> None:
+        for sid, n in self.numbers.items():
+            s = self.model.index.sessions.get(sid) or self.model.pending.get(sid)
+            if n == number and s:
+                node = self.nodes.get(f"a:s:{sid}")
+                if node:
+                    self.stree.move_cursor(node)
+                self.go_to_tab(s)
+
+    def go_to_tab(self, s: Session) -> None:
+        if self.dry_run:
+            self.notify(f"'{s.title}' is already open in a tab.", severity="warning", markup=False)
+        else:
+            self.focus_worker(s)
+
+    @work(thread=True, exclusive=True, group="focus")
+    def focus_worker(self, s: Session) -> None:
+        live = self.live.get(s.id)  # once: the other thread may replace it
+        name = live.name if live else ""
+        if not terminal.focus_tab([name, s.title, clip(s.title, 30)]):
+            message = f"'{s.title}' ya está abierta, pero no encontré una única pestaña con ese nombre."
+            self.call_from_thread(self.notify, message, severity="warning", markup=False)
+
     def current(self) -> NodeData | None:
         node = self.stree.cursor_node
         return node.data if node else None
@@ -473,7 +729,7 @@ class Launcher(App[str]):
 
     def open_session(self, s: Session) -> bool:
         if self.is_open(s):
-            self.notify(f"'{s.title}' is already open in a tab.", severity="warning", markup=False)
+            self.go_to_tab(s)
             return False
         workdir, args = self.model.resume_args(s)
         if not os.path.isdir(workdir):
@@ -555,9 +811,17 @@ class Launcher(App[str]):
 
     def action_hide(self) -> None:
         st = self.model.state
+        before = set(st.hidden_sessions), set(st.hidden_folders)
         res = self._toggle(st.hidden_sessions, st.hidden_folders)
         if res:
             on_, what = res
+            changed = [(a, a ^ b) for a, b in zip((st.hidden_sessions, st.hidden_folders), before, strict=True)]
+
+            def back() -> None:
+                for items, keys in changed:
+                    items.symmetric_difference_update(keys)
+
+            self.undo.append((f"{'ocultar' if on_ else 'mostrar'} {what}", back))
             hint = "" if self.show_hidden else "  Press . to show hidden items."
             self.notify(f"Hid {what}.{hint}" if on_ else f"{what} is visible again.", markup=False)
             self.populate()
@@ -644,12 +908,21 @@ class Launcher(App[str]):
                 self.notify(f"Couldn't delete: {e}", severity="error", markup=False)
                 return
             st = self.model.state
+            lists = [ids for ids in (st.fav_sessions, st.hidden_sessions) if s.id in ids]
+
+            def back() -> None:
+                restore_session(dst, Path(s.file))
+                for ids in lists:
+                    ids.add(s.id)
+
+            self.undo.append((f"borrar {s.title}", back))
             st.fav_sessions.discard(s.id)
             st.hidden_sessions.discard(s.id)
             st.save()
             self.model.index.refresh()
             self.populate()
-            self.notify(f"Deleted '{s.title}'. It can be restored from\n{dst.parent}", markup=False, timeout=10)
+            message = f"Deleted '{s.title}'. Press z to undo, or restore it from\n{dst.parent}"
+            self.notify(message, markup=False, timeout=10)
 
         self.push_screen(
             ConfirmScreen(
@@ -717,21 +990,22 @@ class Launcher(App[str]):
     def search_changed(self, event: Input.Changed) -> None:
         self.query_text = event.value
         self.populate()
-        if len(event.value.strip()) >= 3:
-            self.search_chats(event.value)
+        text, _ = self.split_query()
+        if len(text) >= 3:
+            self.search_chats(event.value, text)
 
     @work(thread=True, exclusive=True, group="chats")
-    def search_chats(self, query: str) -> None:
+    def search_chats(self, query: str, text: str) -> None:
         """Also look inside the conversations. Names match at once; these are added when found."""
         time.sleep(0.25)  # wait for a pause in the typing
         if query != self.query_text:
             return
         model = self.model
-        hits = model.index.search_chats(query)
+        hits = model.index.search_chats(text)
 
         def apply() -> None:
             if query == self.query_text and model is self.model:
-                model.chat_hits = (query.lower().strip(), hits)
+                model.chat_hits = (text.lower().strip(), hits)
                 self.populate()
 
         self.call_from_thread(apply)
@@ -885,10 +1159,21 @@ class Launcher(App[str]):
     @work(thread=True, exclusive=True, group="running")
     def refresh_running(self) -> None:
         found = terminal.running_sessions()
-        if found != self.running:
+        live = terminal.session_states()
+        kinds = {sid: v.kind for sid, v in live.items()}
+        if found == self.running and kinds == {sid: v.kind for sid, v in self.live.items()}:
+
+            def tick() -> None:  # only the minutes changed: leave the tree alone
+                self.live = live
+                for key, node in self.nodes.items():
+                    if key.startswith("a:") and node.data and node.data.session:
+                        node.set_label(self.live_label(node.data.session))
+
+            self.call_from_thread(tick)
+        else:
 
             def apply() -> None:
-                self.running = found
+                self.running, self.live = found, live
                 # Sessions closed before their first prompt never get a transcript
                 for sid, s in list(self.model.pending.items()):
                     if sid not in found and time.time() - s.mtime > 30:

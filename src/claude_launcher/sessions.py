@@ -260,11 +260,56 @@ def delete_session(s: Session, trash_dir: Path) -> Path:
     dst = dst_dir / src.name
     if dst.exists():
         dst = dst_dir / f"{src.stem}.{int(datetime.now().timestamp())}{src.suffix}"
+    _move_with_side(src, dst)
+    return dst
+
+
+def _move_with_side(src: Path, dst: Path) -> None:
+    """Move a transcript and the folder next to it: both, or neither if a file is in use."""
     shutil.move(src, dst)
     side = src.parent / src.stem
     if side.is_dir():
-        shutil.move(side, dst_dir / dst.stem)
-    return dst
+        try:
+            shutil.move(side, dst.parent / dst.stem)
+        except OSError:
+            shutil.move(dst, src)
+            raise
+
+
+def restore_session(trashed: Path, original: Path) -> None:
+    """Undo delete_session."""
+    if original.exists():
+        raise FileExistsError(f"{original} exists")
+    _move_with_side(trashed, original)
+
+
+def last_messages(path: str, count: int = 4, chars: int = 700) -> list[tuple[str, str]]:
+    """The last things the person and Claude wrote, oldest first: ("user" | "assistant", text)."""
+    with open(path, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        f.seek(max(0, size - TAIL_BYTES))
+        lines = f.read().split(b"\n")
+    out: list[tuple[str, str]] = []
+    for line in reversed(lines):
+        if b'"type":"user"' not in line and b'"type":"assistant"' not in line:
+            continue
+        try:
+            entry = json.loads(line)
+            role, content = entry.get("type"), entry["message"]["content"]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if role not in ("user", "assistant") or entry.get("isMeta") or entry.get("isSidechain"):
+            continue
+        if isinstance(content, list):
+            content = "\n".join(
+                str(b.get("text", "")) for b in content if isinstance(b, dict) and b.get("type") == "text"
+            )
+        text = content.strip() if isinstance(content, str) else ""
+        if text and not (role == "user" and text.startswith("<")):
+            out.append((role, text if len(text) <= chars else text[: chars - 1] + "…"))
+            if len(out) == count:
+                break
+    return out[::-1]
 
 
 def repo_folder(cwd: str) -> str:

@@ -4,6 +4,22 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the
 project uses [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Open sessions are grouped at the top by what they are doing (waiting for you, working, finished), with
+  the time since. The state comes from `~/.claude/sessions`, which is not a documented format: when it
+  can't be read, a session is shown as just open.
+- Keys 1-9, or Enter on an open session, switch to its tab.
+- Filters in the search box: `:espera`, `:trabajando`, `:lista`, `:hoy` and `:<folder>`.
+- The details show the end of the conversation and the changed files in git; `+` makes them wider.
+- `z` undoes deleting or hiding, until the launcher is closed.
+- Every action is in the command palette (Ctrl+P); the footer lists only the most used keys.
+- Catppuccin theme, and a chart of the sessions last used on each of the past 14 days.
+
+### Changed
+- Tabs show Claude's own title, which says whether it is working, instead of a fixed one.
+
 ## [0.4.0] - 2026-12-18
 
 ### Added

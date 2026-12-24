@@ -65,8 +65,8 @@ def test_open_tab_runs_windows_terminal(monkeypatch):
     monkeypatch.setenv("WT_SESSION", "x")
     terminal.open_tab(r"C:\work", "a;b", ["--resume", "id"], "")
     (args,) = calls
-    assert args[:8] == [r"C:\wt.exe", "-w", "0", "new-tab", "--title", "a,b", "--suppressApplicationTitle", "-d"]
-    assert args[8] == r"C:\work"
+    assert args[:7] == [r"C:\wt.exe", "-w", "0", "new-tab", "--title", "a,b", "-d"]
+    assert args[7] == r"C:\work"
     script = base64.b64decode(args[-1]).decode("utf-16-le")
     assert script.endswith("claude '--resume' 'id'")
 

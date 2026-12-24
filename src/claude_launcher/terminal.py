@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import psutil
@@ -16,6 +17,13 @@ import psutil
 from claude_launcher.sessions import DEFAULT_CONFIG_DIR
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+
+
+def is_claude(pid: int) -> bool:
+    try:
+        return psutil.Process(pid).name().lower().startswith(("claude", "node"))
+    except (psutil.Error, ValueError):
+        return False
 
 
 def registered_sessions(folder: Path) -> dict[str, int]:
@@ -26,9 +34,9 @@ def registered_sessions(folder: Path) -> dict[str, int]:
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
             pid, sid = int(data["pid"]), str(data["sessionId"])
-            if psutil.Process(pid).name().lower().startswith(("claude", "node")):
+            if is_claude(pid):
                 found[sid.lower()] = pid
-        except (OSError, ValueError, KeyError, TypeError, psutil.Error):
+        except (OSError, ValueError, KeyError, TypeError):
             continue
     return found
 
@@ -48,6 +56,80 @@ def running_sessions() -> dict[str, int]:
         for sid in UUID_RE.findall(cmd):
             found[sid.lower()] = p.pid
     return found
+
+
+@dataclass(frozen=True)
+class Live:
+    """What an open session is doing, as Claude Code notes it in ~/.claude/sessions."""
+
+    kind: str  # waiting | busy | idle | open (unknown)
+    since: float = 0
+    name: str = ""
+
+
+# Not a documented format: anything unexpected is shown as just "open"
+KINDS = {"busy": "busy", "idle": "idle", "waiting": "waiting", "shell": "idle"}  # shell: a background command is left
+
+
+def session_states(folder: Path = DEFAULT_CONFIG_DIR / "sessions") -> dict[str, Live]:
+    found: dict[str, Live] = {}
+    for f in folder.glob("*.json"):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+            kind = KINDS.get(str(data.get("status")), "open")
+            since = float(data.get("statusUpdatedAt") or 0) / 1000
+            sid = str(data["sessionId"]).lower()
+            # A closed tab can leave its file behind, also for a session that was opened again
+            if not is_claude(int(data["pid"])) or (sid in found and found[sid].since > since):
+                continue
+            found[sid] = Live(kind, since, str(data.get("name") or ""))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return found
+
+
+# Tabs can only be reached through UI Automation. Claude puts a status symbol before the name.
+FOCUS_TAB = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$ae = [System.Windows.Automation.AutomationElement]
+$condition = 'System.Windows.Automation.PropertyCondition'
+$tab = [System.Windows.Automation.ControlType]::TabItem
+$scope = [System.Windows.Automation.TreeScope]
+function Get-Plain($s) { ($s -replace '^[^\p{L}\p{N}]+', '').Trim() }
+$names = @($env:LAUNCHER_TABS | ConvertFrom-Json | ForEach-Object { Get-Plain $_ })
+$isTerminal = New-Object $condition($ae::ClassNameProperty, 'CASCADIA_HOSTING_WINDOW_CLASS')
+$isTab = New-Object $condition($ae::ControlTypeProperty, $tab)
+$hits = @(foreach ($w in $ae::RootElement.FindAll($scope::Children, $isTerminal)) {
+    foreach ($t in $w.FindAll($scope::Descendants, $isTab)) {
+        if ($names -contains (Get-Plain $t.Current.Name)) { , @($w, $t) }
+    }
+})
+if ($hits.Count -ne 1) { exit 3 }
+$hits[0][1].GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
+try { $hits[0][0].SetFocus() } catch { }
+exit 0
+"""
+
+
+def focus_tab(names: list[str]) -> bool:
+    """Switch to the tab with one of these names. False if there is none, or more than one."""
+    names = [n for n in dict.fromkeys(names) if n]
+    if not names:
+        return False
+    encoded = base64.b64encode(FOCUS_TAB.encode("utf-16-le")).decode()
+    try:
+        out = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+            env={**os.environ, "LAUNCHER_TABS": json.dumps(names)},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0
 
 
 def in_windows_terminal() -> bool:
@@ -140,8 +222,7 @@ def open_tab(
                 target_window(window),
                 "new-tab",
                 "--title",
-                title,
-                "--suppressApplicationTitle",
+                title,  # only the initial title: Claude replaces it and shows there whether it is working
                 "-d",
                 workdir,
                 *shell,
